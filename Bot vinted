@@ -1,0 +1,116 @@
+import os
+import json
+import requests
+import asyncio
+from discord.ext import tasks, commands
+from discord import Embed
+
+# ================= CONFIG =================
+TOKEN = os.environ.get("TOKEN") or "MTQ1NjcwNzY3MDgzOTkyMjgxMQ.GtmX6E.7RBVUg5u7apK_y1QwaasMrBC1REywC0DM2TIU8"
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID") or 1456707670839922811)
+
+SEARCH_KEYWORDS = ["nike", "adidas", "puma", "stussy", "ralph polo lauren"]
+MAX_PRICE = 80
+CURRENCY = "PLN"
+CHECK_INTERVAL = 300  # co 5 minut
+
+VINTED_URL = "https://www.vinted.pl/api/v2/catalog/items"
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+# ================= BOT =================
+intents = None  # default intents are enough for sending messages
+bot = commands.Bot(command_prefix="!", intents=commands.Intents.default())
+
+# Lista wysłanych ofert
+SEEN_FILE = "seen.json"
+if os.path.exists(SEEN_FILE):
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            seen_items = set(json.load(f))
+    except Exception:
+        seen_items = set()
+else:
+    seen_items = set()
+
+def save_seen():
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(list(seen_items), f, ensure_ascii=False)
+
+def get_vinted_items():
+    items_found = []
+    for keyword in SEARCH_KEYWORDS:
+        params = {
+            "search_text": keyword,
+            "price_to": MAX_PRICE,
+            "currency": CURRENCY,
+            "order": "newest_first",
+            "per_page": 10
+        }
+        try:
+            r = requests.get(VINTED_URL, headers=HEADERS, params=params, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            items = data.get("items", [])
+            items_found.extend(items)
+        except Exception as e:
+            print(f"Błąd przy pobieraniu Vinted dla '{keyword}': {e}")
+    return items_found
+
+def create_embed(item):
+    title = item.get('title', 'Brak tytułu')
+    url = item.get('url')
+    brand = item.get('brand_title', 'brak')
+    price = item.get('price', 'brak')
+
+    embed = Embed(title=title, url=url, description=f"👕 {brand}\n💰 {price} {CURRENCY}", color=0x1abc9c)
+    
+    photos = item.get("photos") or []
+    if photos:
+        photo_url = photos[0].get("url_fullxfull") or photos[0].get("url") or ""
+        if photo_url:
+            embed.set_image(url=photo_url)
+    return embed
+
+@tasks.loop(seconds=CHECK_INTERVAL)
+async def check_vinted():
+    await bot.wait_until_ready()
+    channel = bot.get_channel(CHANNEL_ID)
+    if channel is None:
+        print(f"Nie mogę znaleźć kanału o ID {CHANNEL_ID}")
+        return
+
+    items = get_vinted_items()
+    for item in items:
+        item_id = item.get("id")
+        if not item_id or item_id in seen_items:
+            continue
+        seen_items.add(item_id)
+        embed = create_embed(item)
+        await channel.send(embed=embed)
+        await asyncio.sleep(1)  # krótkie opóźnienie
+    save_seen()
+
+# ================= KOMENDY =================
+@bot.command(name="set_price")
+async def set_price(ctx, price: int):
+    global MAX_PRICE
+    MAX_PRICE = price
+    await ctx.send(f"✅ Maksymalna cena ustawiona na {MAX_PRICE} {CURRENCY}")
+
+@bot.command(name="add_keyword")
+async def add_keyword(ctx, *, keyword: str):
+    SEARCH_KEYWORDS.append(keyword.lower())
+    await ctx.send(f"✅ Dodano słowo kluczowe: {keyword}")
+
+@bot.command(name="list_keywords")
+async def list_keywords(ctx):
+    await ctx.send(f"🔹 Aktualne słowa kluczowe: {', '.join(SEARCH_KEYWORDS)}")
+
+# ================= URUCHOMIENIE BOTA =================
+@bot.event
+async def on_ready():
+    print(f"Zalogowano jako {bot.user}")
+    if not check_vinted.is_running():
+        check_vinted.start()
+
+bot.run(TOKEN)
